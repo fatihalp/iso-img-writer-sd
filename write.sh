@@ -1,187 +1,207 @@
 #!/bin/bash
 
-# --- Performans Ayarları (Kullanıcı tarafından değiştirilebilir) ---
-# Linux'ta oflag=direct kullanılsın mı? (true/false)
-# 'true': Önbelleği bypass eder, ilerleme daha doğru olur ama bazen daha yavaş olabilir.
-# 'false': Önbelleği kullanır, başlangıçta hızlı görünebilir, sonda yavaşlayabilir ama toplamda daha hızlı olabilir.
-LINUX_USE_OFLAG_DIRECT=true
+# ============================================================================
+# ISO/IMG Writer for SD Card/USB - Refactored Version
+# ============================================================================
+# This script writes ISO or IMG files to SD cards or USB drives on Linux and macOS.
+# Refactored for better maintainability, modularity, and code organization.
+# ============================================================================
 
-# dd için blok boyutu. Örn: 1M, 4M, 8M, 16M, 64M, 128M
-# Farklı değerler deneyerek sisteminiz ve hedef aygıtınız için en iyi hızı bulun.
-DD_BLOCK_SIZE="128M"
+# --- Configuration Variables ---
+# Performance settings (user configurable)
+LINUX_USE_OFLAG_DIRECT=true  # Linux: Use oflag=direct? (true/false)
+DD_BLOCK_SIZE="128M"          # Block size for dd (e.g., 1M, 4M, 8M, 16M, 64M, 128M)
+PV_UPDATE_INTERVAL=5          # pv update interval in seconds
+DEFAULT_IMG_PATH="img.img"    # Default image file name
 
-# pv için güncelleme aralığı (saniye). Daha yüksek değer, daha az güncelleme, potansiyel olarak daha az ek yük.
-PV_UPDATE_INTERVAL=5
-# --- Performans Ayarları Sonu ---
+# --- Global Variables ---
+PV_INSTALLED=false
+img_size=""
+img_path=""
+disk_name=""
 
+# ============================================================================
+# UTILITY FUNCTIONS
+# ============================================================================
 
-function find_disk() {
+# Display error message and exit
+error_exit() {
+    echo "Hata: $1" >&2
+    exit 1
+}
+
+# Display warning message
+warning() {
+    echo "Uyarı: $1" >&2
+}
+
+# Check if command exists
+command_exists() {
+    command -v "$1" &> /dev/null
+}
+
+# ============================================================================
+# OS DETECTION AND DISK LISTING
+# ============================================================================
+
+# Detect operating system
+detect_os() {
+    if [[ "$OSTYPE" == "darwin"* ]]; then
+        echo "macos"
+    elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
+        echo "linux"
+    else
+        echo "unsupported"
+    fi
+}
+
+# List available disks based on OS
+list_disks() {
+    local os_type=$(detect_os)
+    
     echo "--------------------------------------------------------------------"
     echo "Kullanılabilir blok aygıtları listeleniyor..."
     echo "--------------------------------------------------------------------"
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-        echo "macOS Diskleri (diskutil list çıktısı):"
-        diskutil list
-        echo ""
-        echo "macOS'ta disk adını bulmak için (yukarıdaki listeye bakın):"
-        echo "1. Hedef diskinizi listeden tanımlayın (örn: /dev/disk6)."
-        echo "   Bir bölümü değil (örn: disk6s1 bir bölümdür), *tüm* diskin TANIMLAYICISINA bakın."
-        echo "   Diskinizi doğru bir şekilde tanımlamak için BOYUT ve AD bilgilerine dikkat edin."
-    elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
-        echo "Linux Diskleri (lsblk -d -o NAME,SIZE,MODEL,VENDOR,TRAN,TYPE,PATH çıktısı):"
-        lsblk -d -o NAME,SIZE,MODEL,VENDOR,TRAN,TYPE,PATH
-        echo ""
-        echo "Linux'ta disk adını bulmak için (yukarıdaki listeye bakın):"
-        echo "1. Hedef diskinizi NAME veya PATH sütunundan tanımlayın (örn: /dev/sdb, /dev/nvme0n1)."
-        echo "   Bir bölümü değil, tüm disk aygıtını seçtiğinizden emin olun ('lsblk -d' ile bölümler genellikle gösterilmez)."
-        echo "   BOYUT, MODEL ve usb, sata, nvme gibi taşıma türüne (TRAN) dikkat edin."
-    else
-        echo "Desteklenmeyen işletim sistemi: $OSTYPE"
-        echo "Diskler otomatik olarak listelenemiyor. Lütfen diskinizi manuel olarak tanımlayın."
-        echo "'pv' kuruluysa ilerleme raporlaması yine de çalışabilir."
-    fi
+    
+    case "$os_type" in
+        "macos")
+            echo "macOS Diskleri (diskutil list çıktısı):"
+            diskutil list
+            echo ""
+            echo "macOS'ta disk adını bulmak için (yukarıdaki listeye bakın):"
+            echo "1. Hedef diskinizi listeden tanımlayın (örn: /dev/disk6)."
+            echo "   Bir bölümü değil (örn: disk6s1 bir bölümdür), *tüm* diskin TANIMLAYICISINA bakın."
+            echo "   Diskinizi doğru bir şekilde tanımlamak için BOYUT ve AD bilgilerine dikkat edin."
+            ;;
+        "linux")
+            echo "Linux Diskleri (lsblk -d -o NAME,SIZE,MODEL,VENDOR,TRAN,TYPE,PATH çıktısı):"
+            lsblk -d -o NAME,SIZE,MODEL,VENDOR,TRAN,TYPE,PATH
+            echo ""
+            echo "Linux'ta disk adını bulmak için (yukarıdaki listeye bakın):"
+            echo "1. Hedef diskinizi NAME veya PATH sütunundan tanımlayın (örn: /dev/sdb, /dev/nvme0n1)."
+            echo "   Bir bölümü değil, tüm disk aygıtını seçtiğinizden emin olun ('lsblk -d' ile bölümler genellikle gösterilmez)."
+            echo "   BOYUT, MODEL ve usb, sata, nvme gibi taşıma türüne (TRAN) dikkat edin."
+            ;;
+        *)
+            echo "Desteklenmeyen işletim sistemi: $OSTYPE"
+            echo "Diskler otomatik olarak listelenemiyor. Lütfen diskinizi manuel olarak tanımlayın."
+            echo "'pv' kuruluysa ilerleme raporlaması yine de çalışabilir."
+            ;;
+    esac
     echo "--------------------------------------------------------------------"
 }
 
-find_disk # Diskleri ve talimatları göstermek için fonksiyonu çağır
+# ============================================================================
+# USER INPUT AND VALIDATION
+# ============================================================================
 
-read -p "Yazmak istediğiniz disk adını girin (örn: /dev/disk6 veya /dev/sdb): " disk_name
-img_path_default="img.img" # Varsayılan imaj dosyası adı
-img_path="$img_path_default"
-
-# macOS: /dev/diskX girildiyse /dev/rdiskX kullanmayı öner
-if [[ "$OSTYPE" == "darwin"* ]] && [[ "$disk_name" =~ ^/dev/disk([0-9]+)$ ]]; then
-    rdisk_name="/dev/rdisk${BASH_REMATCH[1]}"
-    read -p "macOS'ta '$rdisk_name' (raw disk) kullanmak genellikle daha hızlıdır. '$disk_name' yerine '$rdisk_name' kullanılsın mı? (yes/NO): " use_rdisk
-    if [[ "$use_rdisk" == "yes" ]]; then
-        disk_name="$rdisk_name"
-        echo "Raw disk kullanılıyor: $disk_name"
+# Get disk name from user
+get_disk_name() {
+    read -p "Yazmak istediğiniz disk adını girin (örn: /dev/disk6 veya /dev/sdb): " disk_name
+    
+    if [[ -z "$disk_name" ]]; then
+        error_exit "Disk adı boş olamaz."
     fi
-fi
+}
 
-
-# Varsayılan imaj dosyası yoksa, yolunu sor
-if [[ ! -f "$img_path" ]]; then
-    echo "Varsayılan imaj '$img_path_default' geçerli dizinde bulunamadı."
-    read -p "Lütfen imaj dosyanızın tam yolunu girin: " custom_img_path
-    if [[ ! -f "$custom_img_path" ]]; then
-        echo "Hata: İmaj dosyası '$custom_img_path' bulunamadı. Çıkılıyor."
-        exit 1
+# Suggest raw disk for macOS
+suggest_raw_disk() {
+    local os_type=$(detect_os)
+    
+    if [[ "$os_type" == "macos" ]] && [[ "$disk_name" =~ ^/dev/disk([0-9]+)$ ]]; then
+        local rdisk_name="/dev/rdisk${BASH_REMATCH[1]}"
+        read -p "macOS'ta '$rdisk_name' (raw disk) kullanmak genellikle daha hızlıdır. '$disk_name' yerine '$rdisk_name' kullanılsın mı? (yes/NO): " use_rdisk
+        if [[ "$use_rdisk" == "yes" ]]; then
+            disk_name="$rdisk_name"
+            echo "Raw disk kullanılıyor: $disk_name"
+        fi
     fi
-    img_path="$custom_img_path"
-fi
+}
 
-echo "Kullanılan imaj dosyası: $img_path"
-echo "Kullanılacak dd blok boyutu: $DD_BLOCK_SIZE"
-if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-    echo "Linux için oflag=direct ayarı: $LINUX_USE_OFLAG_DIRECT"
-fi
+# Validate disk name format
+validate_disk_name() {
+    local os_type=$(detect_os)
+    
+    case "$os_type" in
+        "macos")
+            if ! [[ "$disk_name" =~ ^/dev/(r?disk)[0-9]+$ ]]; then
+                warning "macOS'ta, bir bütün disk için disk adı /dev/diskX veya /dev/rdiskX gibi olmalıdır (örn: /dev/disk6, /dev/rdisk6)."
+                warning "Girdiğiniz: '$disk_name'. Lütfen bunun doğru *bütün disk tanımlayıcısı* olduğundan ve bir bölüm olmadığından emin olun."
+            fi
+            ;;
+        "linux")
+            if ! [[ "$disk_name" =~ ^/dev/sd[a-z]+$ || \
+                    "$disk_name" =~ ^/dev/nvme[0-9]+n[0-9]+$ || \
+                    "$disk_name" =~ ^/dev/mmcblk[0-9]+$ || \
+                    "$disk_name" =~ ^/dev/xvd[a-z]+$ || \
+                    "$disk_name" =~ ^/dev/vd[a-z]+$ ]]; then
+                warning "Linux'ta, bir bütün disk için disk adı genellikle /dev/sdx, /dev/nvmeXnY, /dev/mmcblkX, /dev/xvdx veya /dev/vdx gibidir."
+                warning "Girdiğiniz: '$disk_name'. Lütfen bunun doğru *bütün disk tanımlayıcısı* olduğundan ve bir bölüm (örn: /dev/sda1) olmadığından emin olun."
+            fi
+            ;;
+    esac
+}
 
-
-# pv kurulu mu kontrol et
-if ! command -v pv &> /dev/null; then
-    echo ""
-    echo "--------------------------------------------------------------------"
-    echo "Uyarı: 'pv' (Pipe Viewer) kurulu değil. İlerleme yüzdesi ve ETA gösterilemeyecek."
-    echo "'pv' olmadan, sadece temel 'dd' durumu gösterilebilir (bazı Linux sistemlerinde)."
-    echo ""
-    echo "'pv' kurmak için:"
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-        echo "  macOS'ta (Homebrew kullanarak): brew install pv"
-    elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
-        echo "  Debian/Ubuntu'da: sudo apt-get update && sudo apt-get install pv"
-        echo "  Fedora/RHEL'de: sudo dnf install pv  (veya sudo yum install pv)"
+# Get and validate image file path
+get_image_path() {
+    img_path="$DEFAULT_IMG_PATH"
+    
+    if [[ ! -f "$img_path" ]]; then
+        echo "Varsayılan imaj '$DEFAULT_IMG_PATH' geçerli dizinde bulunamadı."
+        read -p "Lütfen imaj dosyanızın tam yolunu girin: " custom_img_path
+        if [[ ! -f "$custom_img_path" ]]; then
+            error_exit "İmaj dosyası '$custom_img_path' bulunamadı."
+        fi
+        img_path="$custom_img_path"
     fi
-    echo "--------------------------------------------------------------------"
-    echo ""
-    read -p "Detaylı ilerleme olmadan devam etmek istiyor musunuz? (yes/no): " continue_without_pv
-    if [[ "$continue_without_pv" != "yes" ]]; then
-        echo "Çıkılıyor. Lütfen 'pv' kurup tekrar deneyin."
-        exit 1
+    
+    echo "Kullanılan imaj dosyası: $img_path"
+}
+
+# Get user confirmation for the operation
+get_user_confirmation() {
+    read -p "'$img_path' dosyasını '$disk_name' diskine yazmak istediğinizden KESİNLİKLE emin misiniz? Bu işlem '$disk_name' üzerindeki TÜM VERİLERİ SİLECEKTİR. Onaylamak için 'EVET' yazın: " confirmation
+    if [[ "$confirmation" != "EVET" ]]; then
+        echo "İşlem kullanıcı tarafından iptal edildi."
+        exit 0
     fi
-    PV_INSTALLED=false
-else
-    PV_INSTALLED=true
-    # pv için imaj boyutunu al
-    if [[ "$OSTYPE" == "darwin"* ]]; then
-        img_size=$(stat -f%z "$img_path")
-    else # linux-gnu veya stat -c%s destekleyen diğer Unix benzeri sistemler varsayılıyor
-        img_size=$(stat -c%s "$img_path")
-    fi
+}
 
-    if ! [[ "$img_size" =~ ^[0-9]+$ ]] || [[ "$img_size" -eq 0 ]]; then
-        echo "Hata: '$img_path' dosyasının boyutu belirlenemedi veya dosya boş. Çıkılıyor."
-        exit 1
-    fi
-fi
+# ============================================================================
+# DISK MANAGEMENT
+# ============================================================================
 
-
-# Disk adını doğrula (temel kontrol)
-if [[ -z "$disk_name" ]]; then
-    echo "Hata: Disk adı boş olamaz. Çıkılıyor."
-    exit 1
-fi
-
-# Disk kalıpları için daha spesifik doğrulama
-if [[ "$OSTYPE" == "darwin"* ]]; then
-    # /dev/rdiskX veya /dev/diskX olmalı
-    if ! [[ "$disk_name" =~ ^/dev/(r?disk)[0-9]+$ ]]; then
-        echo "Uyarı: macOS'ta, bir bütün disk için disk adı /dev/diskX veya /dev/rdiskX gibi olmalıdır (örn: /dev/disk6, /dev/rdisk6)."
-        echo "Girdiğiniz: '$disk_name'. Lütfen bunun doğru *bütün disk tanımlayıcısı* olduğundan ve bir bölüm olmadığından emin olun."
-    fi
-elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
-    # Linux'ta bütün diskler için yaygın kalıplar
-    if ! [[ "$disk_name" =~ ^/dev/sd[a-z]+$ || \
-            "$disk_name" =~ ^/dev/nvme[0-9]+n[0-9]+$ || \
-            "$disk_name" =~ ^/dev/mmcblk[0-9]+$ || \
-            "$disk_name" =~ ^/dev/xvd[a-z]+$ || \
-            "$disk_name" =~ ^/dev/vd[a-z]+$ ]]; then
-        echo "Uyarı: Linux'ta, bir bütün disk için disk adı genellikle /dev/sdx, /dev/nvmeXnY, /dev/mmcblkX, /dev/xvdx veya /dev/vdx gibidir."
-        echo "Girdiğiniz: '$disk_name'. Lütfen bunun doğru *bütün disk tanımlayıcısı* olduğundan ve bir bölüm (örn: /dev/sda1) olmadığından emin olun."
-    fi
-fi
-
-
-read -p "'$img_path' dosyasını '$disk_name' diskine yazmak istediğinizden KESİNLİKLE emin misiniz? Bu işlem '$disk_name' üzerindeki TÜM VERİLERİ SİLECEKTİR. Onaylamak için 'EVET' yazın: " confirmation
-if [[ "$confirmation" != "EVET" ]]; then # Büyük harf EVET gerektir
-    echo "İşlem kullanıcı tarafından iptal edildi."
-    exit 0
-fi
-
-echo "'$disk_name' diski veya bölümlerinin kullanımda/bağlı olup olmadığı kontrol ediliyor..."
-# Bağlantıyı kesme mantığı
-if [[ "$OSTYPE" == "darwin"* ]]; then
+# Unmount disk for macOS
+unmount_macos_disk() {
     echo "'$disk_name' (macOS) üzerindeki tüm birimlerin bağlantısı kesilmeye çalışılıyor..."
     if ! diskutil unmountDisk "$disk_name"; then
-        echo "Hata: macOS'ta '$disk_name' diskinin bağlantısı kesilemedi. Kullanımda olabilir veya tanımlayıcı yanlış olabilir."
-        echo "Lütfen diski kullanan işlemler için Etkinlik Monitörü'nü kontrol edin veya disk tanımlayıcısını doğrulayın."
-        echo "Emin olduğunuz takdirde manuel olarak 'sudo diskutil unmountDisk force $disk_name' komutunu deneyebilirsiniz."
-        exit 1
+        error_exit "macOS'ta '$disk_name' diskinin bağlantısı kesilemedi. Kullanımda olabilir veya tanımlayıcı yanlış olabilir."
     else
         echo "'$disk_name' (macOS) üzerindeki tüm birimlerin bağlantısı başarıyla kesildi."
     fi
-elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
-    echo "'$disk_name' (Linux) üzerindeki bölümlerin bağlantısı kesilmeye ve takas alanı (swap) devre dışı bırakılmaya çalışılıyor..."
-    PARTS_TO_UNMOUNT=$(lsblk -lnro NAME,TYPE,MOUNTPOINT "$disk_name" | awk '$2~/part|lvm|md/ && ($3!="" || $3=="[SWAP]") {print $1}')
+}
 
-    if [[ -n "$PARTS_TO_UNMOUNT" ]]; then
-        for part_name in $PARTS_TO_UNMOUNT; do
-            local_part_path="/dev/$part_name"
-            mount_info=$(lsblk -lnro MOUNTPOINT,TYPE "$local_part_path")
-            current_mountpoint=$(echo "$mount_info" | awk '{print $1}')
-            # fs_type=$(echo "$mount_info" | awk '{print $2}') # fs_type şu an kullanılmıyor ama bilgi olarak alınabilir
+# Unmount disk for Linux
+unmount_linux_disk() {
+    echo "'$disk_name' (Linux) üzerindeki bölümlerin bağlantısı kesilmeye ve takas alanı (swap) devre dışı bırakılmaya çalışılıyor..."
+    local parts_to_unmount=$(lsblk -lnro NAME,TYPE,MOUNTPOINT "$disk_name" | awk '$2~/part|lvm|md/ && ($3!="" || $3=="[SWAP]") {print $1}')
+
+    if [[ -n "$parts_to_unmount" ]]; then
+        for part_name in $parts_to_unmount; do
+            local local_part_path="/dev/$part_name"
+            local mount_info=$(lsblk -lnro MOUNTPOINT,TYPE "$local_part_path")
+            local current_mountpoint=$(echo "$mount_info" | awk '{print $1}')
 
             if [[ "$current_mountpoint" == "[SWAP]" ]]; then
                 echo "$local_part_path üzerindeki takas alanı devre dışı bırakılıyor..."
                 if ! sudo swapoff "$local_part_path"; then
-                    echo "Hata: $local_part_path üzerindeki takas alanı devre dışı bırakılamadı. Lütfen manuel olarak halledin."
-                    exit 1
+                    error_exit "$local_part_path üzerindeki takas alanı devre dışı bırakılamadı. Lütfen manuel olarak halledin."
                 fi
             elif [[ -n "$current_mountpoint" ]] && [[ "$current_mountpoint" != " " ]]; then
                 echo "$local_part_path, $current_mountpoint adresinden ayrılıyor..."
                 if ! sudo umount "$local_part_path"; then
                     echo "Hata: $local_part_path ayrılamadı. Lütfen manuel olarak ayırıp tekrar deneyin."
-                    if command -v lsof &> /dev/null; then
+                    if command_exists lsof; then
                         echo "$local_part_path veya bağlama noktasını kullanan olası işlemler:"
                         lsof "$current_mountpoint"
                         lsof "$local_part_path"
@@ -195,8 +215,9 @@ elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
         echo "'$disk_name' üzerinde ayrılacak aktif bağlı bölüm veya takas alanı bulunamadı."
     fi
 
-    if command -v lsof &> /dev/null && lsof "$disk_name" &> /dev/null; then
-        echo "Uyarı: 'lsof', '$disk_name' diskinin hala bazı işlemler tarafından kullanılıyor olabileceğini gösteriyor."
+    # Check for processes still using the disk
+    if command_exists lsof && lsof "$disk_name" &> /dev/null; then
+        warning "'lsof', '$disk_name' diskinin hala bazı işlemler tarafından kullanılıyor olabileceğini gösteriyor."
         lsof "$disk_name"
         read -p "'lsof' uyarısına rağmen yazma işlemine devam edilsin mi? (yes/NO): " lsof_continue
         if [[ "$lsof_continue" != "yes" ]]; then
@@ -204,98 +225,258 @@ elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
             exit 1
         fi
     fi
-fi
+}
 
+# Unmount disk based on OS
+unmount_disk() {
+    echo "'$disk_name' diski veya bölümlerinin kullanımda/bağlı olup olmadığı kontrol ediliyor..."
+    
+    local os_type=$(detect_os)
+    case "$os_type" in
+        "macos")
+            unmount_macos_disk
+            ;;
+        "linux")
+            unmount_linux_disk
+            ;;
+        *)
+            warning "Desteklenmeyen işletim sistemi için disk bağlantısı kesilemedi."
+            ;;
+    esac
+}
 
-echo ""
-echo "'$img_path' imaj dosyası '$disk_name' diskine yazılıyor..."
-echo "Bu işlem biraz zaman alabilir. Lütfen sabırlı olun."
-echo "Blok boyutu: $DD_BLOCK_SIZE"
-echo ""
+# ============================================================================
+# PV (PIPE VIEWER) MANAGEMENT
+# ============================================================================
 
-# dd komutunu işletim sistemine göre belirle
-DD_CMD_BASE="dd of='$disk_name' bs='$DD_BLOCK_SIZE'"
-DD_OFLAGS=""
-DD_STATUS_PROGRESS=""
-
-if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-    if [[ "$LINUX_USE_OFLAG_DIRECT" == true ]]; then
-        DD_OFLAGS="oflag=direct"
-    fi
-    DD_STATUS_PROGRESS="status=progress"
-    DD_CMD="$DD_CMD_BASE $DD_OFLAGS"
-else # macOS veya diğerleri
-    DD_CMD="$DD_CMD_BASE"
-fi
-
-
-if [[ "$PV_INSTALLED" == true ]]; then
-    echo "'pv' ilerleme takibi için kullanılıyor (Güncelleme aralığı: ${PV_UPDATE_INTERVAL}s)."
-    # $img_path ve $disk_name boşluk içerebilirse düzgün çalışması için tırnak içinde olmalı
-    # sudo sh -c "..." içindeki değişkenler ($img_size, $img_path, $DD_CMD) geçerli kabuk tarafından genişletilir.
-    if ! sudo sh -c "pv -N 'Imaj Yazılıyor' -s \"$img_size\" -petrb -i \"$PV_UPDATE_INTERVAL\" \"$img_path\" | $DD_CMD"; then
-        echo "Hata: 'pv | dd' işlemi sırasında hata. Yazma başarısız olmuş veya kesilmiş olabilir."
-        exit 1
-    fi
-else
-    echo "Uyarı: 'pv' bulunamadı. İşletim sistemine özgü ilerleme ile 'dd' deneniyor."
-    if [[ "$OSTYPE" == "linux-gnu"* ]];
-    then
-        echo "Linux'ta 'dd $DD_STATUS_PROGRESS' kullanılıyor."
-        # $DD_STATUS_PROGRESS'ı if="$img_path" öncesine veya sonrasına eklemek fark etmez
-        if ! sudo dd if="$img_path" $DD_CMD $DD_STATUS_PROGRESS; then
-             echo "Hata: 'dd' işlemi sırasında hata. Yazma başarısız olmuş veya kesilmiş olabilir."
-             exit 1
+# Check if pv is installed and get image size
+check_pv_and_get_size() {
+    if ! command_exists pv; then
+        echo ""
+        echo "--------------------------------------------------------------------"
+        echo "Uyarı: 'pv' (Pipe Viewer) kurulu değil. İlerleme yüzdesi ve ETA gösterilemeyecek."
+        echo "'pv' olmadan, sadece temel 'dd' durumu gösterilebilir (bazı Linux sistemlerinde)."
+        echo ""
+        echo "'pv' kurmak için:"
+        local os_type=$(detect_os)
+        case "$os_type" in
+            "macos")
+                echo "  macOS'ta (Homebrew kullanarak): brew install pv"
+                ;;
+            "linux")
+                echo "  Debian/Ubuntu'da: sudo apt-get update && sudo apt-get install pv"
+                echo "  Fedora/RHEL'de: sudo dnf install pv  (veya sudo yum install pv)"
+                ;;
+        esac
+        echo "--------------------------------------------------------------------"
+        echo ""
+        read -p "Detaylı ilerleme olmadan devam etmek istiyor musunuz? (yes/no): " continue_without_pv
+        if [[ "$continue_without_pv" != "yes" ]]; then
+            echo "Çıkılıyor. Lütfen 'pv' kurup tekrar deneyin."
+            exit 1
         fi
-    elif [[ "$OSTYPE" == "darwin"* ]]; then
-        echo "macOS'ta 'pv' olmadan, 'dd' sınırlı geri bildirim sağlar."
-        echo "Durumu kontrol etmek için Ctrl+T tuşlarına basmayı (veya başka bir terminalde 'sudo pkill -INFO -x dd' çalıştırmayı) deneyebilirsiniz."
-        if ! sudo dd if="$img_path" $DD_CMD; then
-             echo "Hata: 'dd' işlemi sırasında hata. Yazma başarısız olmuş veya kesilmiş olabilir."
-             exit 1
-        fi
+        PV_INSTALLED=false
     else
-        echo "Belirli 'dd' ilerlemesi için desteklenmeyen işletim sistemi. Genel 'dd' deneniyor."
-        if ! sudo dd if="$img_path" $DD_CMD; then
-             echo "Hata: 'dd' işlemi sırasında hata. Yazma başarısız olmuş veya kesilmiş olabilir."
-             exit 1
+        PV_INSTALLED=true
+        # Get image size for pv
+        local os_type=$(detect_os)
+        if [[ "$os_type" == "macos" ]]; then
+            img_size=$(stat -f%z "$img_path")
+        else
+            img_size=$(stat -c%s "$img_path")
+        fi
+
+        if ! [[ "$img_size" =~ ^[0-9]+$ ]] || [[ "$img_size" -eq 0 ]]; then
+            error_exit "'$img_path' dosyasının boyutu belirlenemedi veya dosya boş."
         fi
     fi
-fi
+}
 
-echo "Tüm verilerin diske yazıldığından emin olunuyor (syncing)..."
-if [[ "$OSTYPE" == "darwin"* ]]; then
-    sync
-    sync
-else
-    sudo sync
-fi
-sleep 3
+# ============================================================================
+# WRITE OPERATIONS
+# ============================================================================
 
-echo ""
-echo "--------------------------------------------------------------------"
-echo "Yazma işlemi '$disk_name' diskine başarıyla tamamlandı."
-echo "Şimdi diski güvenle çıkarmayı veya kaldırmayı deneyebilirsiniz."
-if [[ "$OSTYPE" == "darwin"* ]]; then
-    echo "macOS'ta, çıkarmak için Disk İzlencesi'ni veya Finder'ı kullanabilirsiniz."
-    echo "Komut satırı (isteğe bağlı, uygunsa): diskutil eject $disk_name"
-elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
-    echo "Linux'ta, komut isteminin geri döndüğünden ve sistem etkinliğinin sona erdiğinden emin olun."
-    echo "Sync işleminden sonra fiziksel olarak çıkarmak genellikle yeterlidir veya masaüstü ortamınızın çıkarma seçeneğini kullanın."
-fi
-echo "--------------------------------------------------------------------"
+# Build dd command based on OS
+build_dd_command() {
+    local dd_cmd_base="dd of='$disk_name' bs='$DD_BLOCK_SIZE'"
+    local dd_oflags=""
+    local dd_status_progress=""
+    
+    local os_type=$(detect_os)
+    if [[ "$os_type" == "linux" ]]; then
+        if [[ "$LINUX_USE_OFLAG_DIRECT" == true ]]; then
+            dd_oflags="oflag=direct"
+        fi
+        dd_status_progress="status=progress"
+        echo "$dd_cmd_base $dd_oflags"
+    else
+        echo "$dd_cmd_base"
+    fi
+}
 
-echo ""
-echo "--- PERFORMANS İPUÇLARI ---"
-echo "Yazma hızı beklentinizden düşükse şunları deneyebilirsiniz:"
-echo "1. Blok Boyutu ('bs'): Betiğin başındaki 'DD_BLOCK_SIZE' değişkenini değiştirerek farklı blok boyutları (örn: '1M', '8M', '16M', '32M', '64M', '128M') deneyin. Bazı aygıtlar belirli blok boyutlarında daha hızlı çalışır."
-if [[ "$OSTYPE" == "linux-gnu"* ]]; then
-echo "2. 'oflag=direct' (Linux): Betiğin başındaki 'LINUX_USE_OFLAG_DIRECT' değişkenini 'false' olarak ayarlayarak işletim sistemi önbelleğini kullanmayı deneyin. Bu, bazı durumlarda hızı artırabilir."
-fi
-if [[ "$OSTYPE" == "darwin"* ]]; then
-echo "3. Raw Disk ('rdisk') (macOS): Eğer betik size '/dev/rdiskX' kullanmayı önermediyse ve siz '/dev/diskX' girdiyseniz, bir sonraki çalıştırmada '/dev/rdiskX' (örn: /dev/rdisk6) deneyin. Bu genellikle daha hızlıdır."
-fi
-echo "4. USB Bağlantısı: USB 2.0 portu yerine USB 3.0+ portu kullanın. Kaliteli bir USB kablosu ve doğrudan bilgisayar portu (hub yerine) da fark yaratabilir."
-echo "5. Sistem Yükü: Yazma işlemi sırasında bilgisayarınızda çalışan diğer yoğun I/O işlemleri hızı etkileyebilir."
-echo "6. Hedef Aygıt: Kullandığınız USB bellek, SD kart veya diskin kendi maksimum yazma hızı da bir sınırlayıcı faktördür."
-echo "--------------------------"
+# Write image using pv
+write_with_pv() {
+    local dd_cmd=$(build_dd_command)
+    echo "'pv' ilerleme takibi için kullanılıyor (Güncelleme aralığı: ${PV_UPDATE_INTERVAL}s)."
+    
+    if ! sudo sh -c "pv -N 'Imaj Yazılıyor' -s \"$img_size\" -petrb -i \"$PV_UPDATE_INTERVAL\" \"$img_path\" | $dd_cmd"; then
+        error_exit "'pv | dd' işlemi sırasında hata. Yazma başarısız olmuş veya kesilmiş olabilir."
+    fi
+}
+
+# Write image using dd only
+write_with_dd() {
+    echo "Uyarı: 'pv' bulunamadı. İşletim sistemine özgü ilerleme ile 'dd' deneniyor."
+    
+    local os_type=$(detect_os)
+    local dd_cmd=$(build_dd_command)
+    
+    case "$os_type" in
+        "linux")
+            echo "Linux'ta 'dd status=progress' kullanılıyor."
+            if ! sudo dd if="$img_path" $dd_cmd status=progress; then
+                error_exit "'dd' işlemi sırasında hata. Yazma başarısız olmuş veya kesilmiş olabilir."
+            fi
+            ;;
+        "macos")
+            echo "macOS'ta 'pv' olmadan, 'dd' sınırlı geri bildirim sağlar."
+            echo "Durumu kontrol etmek için Ctrl+T tuşlarına basmayı (veya başka bir terminalde 'sudo pkill -INFO -x dd' çalıştırmayı) deneyebilirsiniz."
+            if ! sudo dd if="$img_path" $dd_cmd; then
+                error_exit "'dd' işlemi sırasında hata. Yazma başarısız olmuş veya kesilmiş olabilir."
+            fi
+            ;;
+        *)
+            echo "Belirli 'dd' ilerlemesi için desteklenmeyen işletim sistemi. Genel 'dd' deneniyor."
+            if ! sudo dd if="$img_path" $dd_cmd; then
+                error_exit "'dd' işlemi sırasında hata. Yazma başarısız olmuş veya kesilmiş olabilir."
+            fi
+            ;;
+    esac
+}
+
+# Perform the write operation
+perform_write() {
+    echo ""
+    echo "'$img_path' imaj dosyası '$disk_name' diskine yazılıyor..."
+    echo "Bu işlem biraz zaman alabilir. Lütfen sabırlı olun."
+    echo "Blok boyutu: $DD_BLOCK_SIZE"
+    local os_type=$(detect_os)
+    if [[ "$os_type" == "linux" ]]; then
+        echo "Linux için oflag=direct ayarı: $LINUX_USE_OFLAG_DIRECT"
+    fi
+    echo ""
+
+    if [[ "$PV_INSTALLED" == true ]]; then
+        write_with_pv
+    else
+        write_with_dd
+    fi
+}
+
+# Sync and finish
+sync_and_finish() {
+    echo "Tüm verilerin diske yazıldığından emin olunuyor (syncing)..."
+    local os_type=$(detect_os)
+    if [[ "$os_type" == "macos" ]]; then
+        sync
+        sync
+    else
+        sudo sync
+    fi
+    sleep 3
+}
+
+# ============================================================================
+# INFORMATION AND HELP
+# ============================================================================
+
+# Display completion message
+display_completion_message() {
+    echo ""
+    echo "--------------------------------------------------------------------"
+    echo "Yazma işlemi '$disk_name' diskine başarıyla tamamlandı."
+    echo "Şimdi diski güvenle çıkarmayı veya kaldırmayı deneyebilirsiniz."
+    
+    local os_type=$(detect_os)
+    case "$os_type" in
+        "macos")
+            echo "macOS'ta, çıkarmak için Disk İzlencesi'ni veya Finder'ı kullanabilirsiniz."
+            echo "Komut satırı (isteğe bağlı, uygunsa): diskutil eject $disk_name"
+            ;;
+        "linux")
+            echo "Linux'ta, komut isteminin geri döndüğünden ve sistem etkinliğinin sona erdiğinden emin olun."
+            echo "Sync işleminden sonra fiziksel olarak çıkarmak genellikle yeterlidir veya masaüstü ortamınızın çıkarma seçeneğini kullanın."
+            ;;
+    esac
+    echo "--------------------------------------------------------------------"
+}
+
+# Display performance tips
+display_performance_tips() {
+    echo ""
+    echo "--- PERFORMANS İPUÇLARI ---"
+    echo "Yazma hızı beklentinizden düşükse şunları deneyebilirsiniz:"
+    echo "1. Blok Boyutu ('bs'): Betiğin başındaki 'DD_BLOCK_SIZE' değişkenini değiştirerek farklı blok boyutları (örn: '1M', '8M', '16M', '32M', '64M', '128M') deneyin. Bazı aygıtlar belirli blok boyutlarında daha hızlı çalışır."
+    
+    local os_type=$(detect_os)
+    case "$os_type" in
+        "linux")
+            echo "2. 'oflag=direct' (Linux): Betiğin başındaki 'LINUX_USE_OFLAG_DIRECT' değişkenini 'false' olarak ayarlayarak işletim sistemi önbelleğini kullanmayı deneyin. Bu, bazı durumlarda hızı artırabilir."
+            ;;
+        "macos")
+            echo "3. Raw Disk ('rdisk') (macOS): Eğer betik size '/dev/rdiskX' kullanmayı önermediyse ve siz '/dev/diskX' girdiyseniz, bir sonraki çalıştırmada '/dev/rdiskX' (örn: /dev/rdisk6) deneyin. Bu genellikle daha hızlıdır."
+            ;;
+    esac
+    
+    echo "4. USB Bağlantısı: USB 2.0 portu yerine USB 3.0+ portu kullanın. Kaliteli bir USB kablosu ve doğrudan bilgisayar portu (hub yerine) de fark yaratabilir."
+    echo "5. Sistem Yükü: Yazma işlemi sırasında bilgisayarınızda çalışan diğer yoğun I/O işlemleri hızı etkileyebilir."
+    echo "6. Hedef Aygıt: Kullandığınız USB bellek, SD kart veya diskin kendi maksimum yazma hızı da bir sınırlayıcı faktördür."
+    echo "--------------------------"
+}
+
+# Display usage information
+display_usage() {
+    echo "ISO/IMG Writer for SD Card/USB - Kullanım Bilgisi"
+    echo ""
+    echo "Bu betik ISO veya IMG dosyalarını SD kartlara veya USB sürücülere yazar."
+    echo ""
+    echo "Kullanım: $0 [seçenekler]"
+    echo ""
+    echo "Seçenekler:"
+    echo "  -h, --help     Bu yardım mesajını göster"
+    echo ""
+    echo "Varsayılan olarak 'img.img' dosyasını arar."
+    echo "Dosya bulunamazsa, dosya yolunu girmenizi ister."
+    echo ""
+    echo "Önemli: Bu işlem hedef diskteki TÜM VERİLERİ siler!"
+}
+
+# ============================================================================
+# MAIN EXECUTION
+# ============================================================================
+
+# Main function
+main() {
+    # Check for help flag
+    if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+        display_usage
+        exit 0
+    fi
+    
+    # Execute main workflow
+    list_disks
+    get_disk_name
+    suggest_raw_disk
+    validate_disk_name
+    get_image_path
+    check_pv_and_get_size
+    get_user_confirmation
+    unmount_disk
+    perform_write
+    sync_and_finish
+    display_completion_message
+    display_performance_tips
+}
+
+# Run main function with all arguments
+main "$@"
